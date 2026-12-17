@@ -1,0 +1,30 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node / Tauri
+node_modules
+dist
+.output
+src-tauri/target
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.local.json
+secrets/
+
+# Models and runtime data
+/models/**/*.onnx
+/models/**/*.gguf
+/data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
