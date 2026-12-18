@@ -49,7 +49,7 @@ impl OpenAiCompatibleConfig {
             base_url: "http://127.0.0.1:11434/v1".to_string(),
             model: model.into(),
             api_key: None,
-            timeout_ms: 8_000,
+            timeout_ms: 20_000,
         }
     }
 }
@@ -73,6 +73,7 @@ impl OpenAiCompatibleProvider {
 struct ChatRequest<'a> {
     model: &'a str,
     temperature: f32,
+    max_tokens: u32,
     messages: [ChatMessage<'a>; 2],
 }
 
@@ -103,7 +104,7 @@ impl TranslationProvider for OpenAiCompatibleProvider {
     }
 
     fn options_fingerprint(&self) -> String {
-        format!("{}@{}", self.config.base_url, self.config.model)
+        format!("{}@{}#v3", self.config.base_url, self.config.model)
     }
 
     fn translate<'a>(
@@ -116,13 +117,19 @@ impl TranslationProvider for OpenAiCompatibleProvider {
                 "{}/chat/completions",
                 self.config.base_url.trim_end_matches('/')
             );
+            let src_name = language_name(&req.source_lang);
+            let dst_name = language_name(&req.target_lang);
             let system_prompt = format!(
-                "Translate the following game text from {} to {}. Output ONLY the translation, with no explanations or quotes.",
-                req.source_lang, req.target_lang
+                "You are a professional game/UI translator. Translate from {src_name} to {dst_name}. Output ONLY pure {dst_name}. Never output Chinese, Japanese, or {src_name} words (except proper nouns/names). No explanations or quotes."
+            );
+            let user_prompt = format!(
+                "Translate the following text into pure {dst_name}:\n{}",
+                req.source_text
             );
             let body = ChatRequest {
                 model: &self.config.model,
                 temperature: 0.1,
+                max_tokens: 128,
                 messages: [
                     ChatMessage {
                         role: "system",
@@ -130,7 +137,7 @@ impl TranslationProvider for OpenAiCompatibleProvider {
                     },
                     ChatMessage {
                         role: "user",
-                        content: &req.source_text,
+                        content: &user_prompt,
                     },
                 ],
             };
@@ -171,6 +178,26 @@ impl TranslationProvider for OpenAiCompatibleProvider {
                 elapsed_ms: start.elapsed().as_millis() as u64,
             })
         })
+    }
+}
+
+/// Maps common ISO language codes to full English names for clearer LLM instructions.
+fn language_name(code: &str) -> &str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" => "English",
+        "id" | "in" => "Indonesian",
+        "ja" | "jp" => "Japanese",
+        "ko" | "kr" => "Korean",
+        "zh" | "zh-cn" | "zh-hans" => "Simplified Chinese",
+        "zh-tw" | "zh-hant" => "Traditional Chinese",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "pt" => "Portuguese",
+        "ru" => "Russian",
+        "th" => "Thai",
+        "vi" => "Vietnamese",
+        _ => code,
     }
 }
 
