@@ -18,6 +18,8 @@ secrets/
 # Models and runtime data
 /models/**/*.onnx
 /models/**/*.gguf
+/models/**/*.dll
+/models/ocr/dict.txt
 /data/
 *.sqlite
 *.sqlite-shm
