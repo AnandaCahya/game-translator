@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use game_translator_core::{AppConfig, list_capturable_windows, run_session};
 use tracing_subscriber::EnvFilter;
 
@@ -15,7 +17,8 @@ fn print_usage() {
          \t--model <name>              Translation model (default: qwen2.5:3b)\n\
          \t--api-key-env <VAR>         Read optional API key from environment variable\n\
          \t--stub-ocr                  Use stub OCR (for testing without ONNX models)\n\
-         \t--echo-translate            Use echo translator (for testing without Ollama/API)"
+         \t--echo-translate            Use echo translator (for testing without Ollama/API)\n\
+         \t--optimal                   Wait for stable/readable text and reuse unchanged positions"
     );
 }
 
@@ -74,6 +77,7 @@ async fn main() {
             }
             "--stub-ocr" => cfg.use_stub_ocr = true,
             "--echo-translate" => cfg.use_echo_translation = true,
+            "--optimal" => cfg.optimal = true,
             other => {
                 eprintln!("Unknown argument: {other}");
                 print_usage();
@@ -100,9 +104,69 @@ async fn main() {
         return;
     }
 
-    if cfg.window_id.is_none() && cfg.window_title_query.is_none() {
-        print_usage();
-        std::process::exit(2);
+    if cfg.window_id.is_none() {
+        let windows = match list_capturable_windows() {
+            Ok(w) => w,
+            Err(err) => {
+                eprintln!("Failed to list windows: {err}");
+                std::process::exit(1);
+            }
+        };
+        let candidates: Vec<_> = match &cfg.window_title_query {
+            Some(q) => {
+                let needle = q.to_lowercase();
+                windows
+                    .into_iter()
+                    .filter(|w| {
+                        w.title.to_lowercase().contains(&needle)
+                            || w.process_name.to_lowercase().contains(&needle)
+                    })
+                    .collect()
+            }
+            None => windows,
+        };
+
+        if candidates.is_empty() {
+            eprintln!("No matching window found.");
+            std::process::exit(1);
+        }
+        if candidates.len() == 1 && cfg.window_title_query.is_some() {
+            cfg.window_id = Some(candidates[0].id);
+        } else {
+            println!("Pilih window target:");
+            for (i, w) in candidates.iter().enumerate() {
+                println!(
+                    "  [{}] [{}] {} ({}x{}, id={})",
+                    i + 1,
+                    w.process_name,
+                    w.title,
+                    w.bounds.width,
+                    w.bounds.height,
+                    w.id
+                );
+            }
+            print!(
+                "Masukkan nomor (1-{}), atau 'q' untuk batal: ",
+                candidates.len()
+            );
+            let _ = io::stdout().flush();
+            let mut input = String::new();
+            if io::stdin().read_line(&mut input).is_err() {
+                std::process::exit(1);
+            }
+            let trimmed = input.trim();
+            if trimmed.eq_ignore_ascii_case("q") {
+                return;
+            }
+            let idx = match trimmed.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= candidates.len() => n - 1,
+                _ => {
+                    eprintln!("Pilihan tidak valid: {trimmed}");
+                    std::process::exit(2);
+                }
+            };
+            cfg.window_id = Some(candidates[idx].id);
+        }
     }
 
     if let Err(err) = run_session(cfg).await {

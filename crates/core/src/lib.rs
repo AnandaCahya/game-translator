@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use game_translator_cache::TranslationCache;
 use game_translator_capture::{CaptureConfig, enumerate_windows, start_capture_session};
-use game_translator_common::{SessionId, WindowInfo};
+use game_translator_common::{OverlayState, SessionId, WindowInfo};
 use game_translator_ocr::{OcrProvider, OnnxOcrConfig, OnnxOcrProvider, StubOcrProvider};
 use game_translator_overlay::spawn_overlay;
 use game_translator_pipeline::{PipelineConfig, run_pipeline};
@@ -29,6 +29,8 @@ pub enum CoreError {
     Overlay(#[from] game_translator_overlay::OverlayError),
     #[error("no matching window found")]
     WindowNotFound,
+    #[error("multiple windows matched; use --window-id instead:\n{0}")]
+    AmbiguousWindow(String),
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +47,7 @@ pub struct AppConfig {
     pub onnx_ocr: OnnxOcrConfig,
     pub use_stub_ocr: bool,
     pub use_echo_translation: bool,
+    pub optimal: bool,
 }
 
 impl Default for AppConfig {
@@ -63,6 +66,7 @@ impl Default for AppConfig {
             onnx_ocr: OnnxOcrConfig::default(),
             use_stub_ocr: false,
             use_echo_translation: false,
+            optimal: false,
         }
     }
 }
@@ -81,10 +85,22 @@ fn resolve_window(config: &AppConfig) -> Result<WindowInfo, CoreError> {
     }
     if let Some(query) = &config.window_title_query {
         let q = query.to_lowercase();
-        return windows
+        let mut matches: Vec<WindowInfo> = windows
             .into_iter()
-            .find(|w| w.title.to_lowercase().contains(&q))
-            .ok_or(CoreError::WindowNotFound);
+            .filter(|w| w.title.to_lowercase().contains(&q))
+            .collect();
+        return match matches.len() {
+            0 => Err(CoreError::WindowNotFound),
+            1 => Ok(matches.remove(0)),
+            _ => {
+                let list = matches
+                    .iter()
+                    .map(|w| format!("  {} [{}] {}", w.id, w.process_name, w.title))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Err(CoreError::AmbiguousWindow(list))
+            }
+        };
     }
     Err(CoreError::WindowNotFound)
 }
@@ -121,7 +137,7 @@ pub async fn run_session(config: AppConfig) -> Result<(), CoreError> {
         Arc::new(OpenAiCompatibleProvider::new(tr_cfg)?)
     };
 
-    let (overlay_tx, overlay_rx) = watch::channel(Vec::new());
+    let (overlay_tx, overlay_rx) = watch::channel(OverlayState::default());
     let overlay_handle = spawn_overlay(overlay_rx)?;
 
     // Bounded capacity 2: capture drops stale frames when pipeline is busy.
@@ -140,6 +156,7 @@ pub async fn run_session(config: AppConfig) -> Result<(), CoreError> {
             session_id,
             source_lang: config.source_lang,
             target_lang: config.target_lang,
+            optimal: config.optimal,
             ..PipelineConfig::default()
         },
         frame_rx,
