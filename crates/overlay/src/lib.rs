@@ -1,6 +1,6 @@
 //! Native transparent click-through floating-box overlay.
 
-use game_translator_common::OverlayBox;
+use game_translator_common::OverlayState;
 use thiserror::Error;
 use tokio::sync::watch;
 
@@ -42,7 +42,7 @@ impl Drop for OverlayHandle {
 
 /// Spawns the native transparent click-through overlay window on a dedicated Win32 message-loop thread.
 pub fn spawn_overlay(
-    overlay_rx: watch::Receiver<Vec<OverlayBox>>,
+    overlay_rx: watch::Receiver<OverlayState>,
 ) -> Result<OverlayHandle, OverlayError> {
     #[cfg(windows)]
     {

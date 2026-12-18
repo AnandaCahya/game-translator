@@ -77,6 +77,8 @@ pub struct OcrTextBlock {
     pub text: String,
     pub confidence: f32,
     pub bounds: FrameRect,
+    #[serde(default)]
+    pub line_height: Option<u32>,
     pub language: Option<String>,
 }
 
@@ -123,8 +125,18 @@ pub struct OverlayBox {
     pub session_id: SessionId,
     pub seq: FrameSeq,
     pub screen_rect: ScreenRect,
+    #[serde(default)]
+    pub line_height: Option<u32>,
     pub translated_text: String,
     pub source_text: String,
+}
+
+/// Snapshot published to the native overlay window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayState {
+    pub boxes: Vec<OverlayBox>,
+    /// Active translation progress indicator (e.g. `"Menerjemahkan 1/3"`), hidden when `None`.
+    pub status: Option<String>,
 }
 
 /// Converts a frame-local rectangle into physical screen pixel coordinates.

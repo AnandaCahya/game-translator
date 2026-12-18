@@ -2,13 +2,16 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
-use game_translator_common::OverlayBox;
+use game_translator_common::OverlayState;
 use tokio::sync::watch;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DT_LEFT, DT_TOP, DT_WORDBREAK, DeleteObject,
-    DrawTextW, EndPaint, FillRect, FrameRect, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DT_CALCRECT, DT_LEFT, DT_TOP, DT_WORDBREAK,
+    DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, InvalidateRect, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
@@ -24,8 +27,8 @@ use crate::{OverlayError, OverlayHandle};
 
 const WM_APP_REDRAW: u32 = WM_APP + 1;
 
-struct OverlayState {
-    boxes: Arc<Mutex<Vec<OverlayBox>>>,
+struct OverlayStateData {
+    snapshot: Arc<Mutex<OverlayState>>,
     vx: i32,
     vy: i32,
 }
@@ -49,11 +52,15 @@ pub fn post_close(hwnd_raw: usize) {
 }
 
 pub fn spawn_overlay(
-    mut overlay_rx: watch::Receiver<Vec<OverlayBox>>,
+    mut overlay_rx: watch::Receiver<OverlayState>,
 ) -> Result<OverlayHandle, OverlayError> {
+    // SAFETY: Ensure virtual screen metrics and overlay coordinates use physical pixels.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<usize, String>>(1);
-    let boxes_shared = Arc::new(Mutex::new(Vec::<OverlayBox>::new()));
-    let boxes_ui = Arc::clone(&boxes_shared);
+    let snapshot_shared = Arc::new(Mutex::new(OverlayState::default()));
+    let snapshot_ui = Arc::clone(&snapshot_shared);
 
     let join = std::thread::Builder::new()
         .name("native-overlay".to_string())
@@ -76,8 +83,8 @@ pub fn spawn_overlay(
                 let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
                 let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
-                let state = Box::new(OverlayState {
-                    boxes: boxes_ui,
+                let state = Box::new(OverlayStateData {
+                    snapshot: snapshot_ui,
                     vx,
                     vy,
                 });
@@ -118,7 +125,7 @@ pub fn spawn_overlay(
             let hwnd_raw = hwnd.0 as usize;
             let _ = init_tx.send(Ok(hwnd_raw));
 
-            let boxes_watcher = Arc::clone(&boxes_shared);
+            let snapshot_watcher = Arc::clone(&snapshot_shared);
             let watcher_join = std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -130,7 +137,7 @@ pub fn spawn_overlay(
                 rt.block_on(async move {
                     while overlay_rx.changed().await.is_ok() {
                         let latest = overlay_rx.borrow().clone();
-                        if let Ok(mut guard) = boxes_watcher.lock() {
+                        if let Ok(mut guard) = snapshot_watcher.lock() {
                             *guard = latest;
                         }
                         let target = HWND(hwnd_raw as *mut core::ffi::c_void);
@@ -182,61 +189,124 @@ unsafe extern "system" fn overlay_wnd_proc(
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OverlayState;
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OverlayStateData;
                 if !state_ptr.is_null() {
                     let state = &*state_ptr;
-                    if let Ok(boxes) = state.boxes.lock() {
+                    if let Ok(snapshot) = state.snapshot.lock() {
                         let bg_brush = CreateSolidBrush(COLORREF(0x001E1612)); // BGR: RGB(18, 22, 30)
                         let border_brush = CreateSolidBrush(COLORREF(0x00FF8C50)); // BGR: RGB(80, 140, 255)
                         let font_name = to_wide("Segoe UI");
-                        let font = CreateFontW(
-                            18,
-                            0,
-                            0,
-                            0,
-                            600,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            PCWSTR(font_name.as_ptr()),
-                        );
-                        let old_font = SelectObject(hdc, font);
                         SetBkMode(hdc, TRANSPARENT);
                         SetTextColor(hdc, COLORREF(0x00FFF8F5));
 
-                        for item in boxes.iter() {
+                        for item in snapshot.boxes.iter() {
                             let left = item.screen_rect.x - state.vx;
                             let top = item.screen_rect.y - state.vy;
-                            let right = left + (item.screen_rect.width.max(80) as i32);
-                            let bottom = top + (item.screen_rect.height.max(32) as i32);
+                            let box_w = item.screen_rect.width.max(40) as i32;
+                            let min_h = item.screen_rect.height.max(18) as i32;
+                            let font_h = item
+                                .line_height
+                                .unwrap_or(item.screen_rect.height)
+                                .clamp(12, 30) as i32;
 
-                            let mut rect = RECT {
-                                left,
-                                top,
-                                right,
-                                bottom,
-                            };
-                            FillRect(hdc, &rect, bg_brush);
-                            FrameRect(hdc, &rect, border_brush);
-
-                            rect.left += 6;
-                            rect.top += 4;
-                            rect.right -= 6;
-                            rect.bottom -= 4;
+                            let font = CreateFontW(
+                                font_h,
+                                0,
+                                0,
+                                0,
+                                600,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                PCWSTR(font_name.as_ptr()),
+                            );
+                            let old_font = SelectObject(hdc, font);
 
                             let mut text_w = OsStr::new(&item.translated_text)
                                 .encode_wide()
                                 .collect::<Vec<u16>>();
+
+                            let mut calc_rect = RECT {
+                                left: 0,
+                                top: 0,
+                                right: (box_w - 8).max(24),
+                                bottom: 0,
+                            };
+                            DrawTextW(
+                                hdc,
+                                &mut text_w,
+                                &mut calc_rect,
+                                DT_CALCRECT | DT_LEFT | DT_TOP | DT_WORDBREAK,
+                            );
+
+                            let needed_w = (calc_rect.right - calc_rect.left) + 8;
+                            let final_w = box_w.max(needed_w);
+                            let needed_h = (calc_rect.bottom - calc_rect.top) + 4;
+                            let mut rect = RECT {
+                                left,
+                                top,
+                                right: left + final_w,
+                                bottom: top + min_h.max(needed_h),
+                            };
+                            FillRect(hdc, &rect, bg_brush);
+                            FrameRect(hdc, &rect, border_brush);
+
+                            rect.left += 4;
+                            rect.top += 2;
+                            rect.right -= 4;
+                            rect.bottom -= 2;
+
                             DrawTextW(hdc, &mut text_w, &mut rect, DT_LEFT | DT_TOP | DT_WORDBREAK);
+                            SelectObject(hdc, old_font);
+                            let _ = DeleteObject(font);
                         }
 
-                        SelectObject(hdc, old_font);
-                        let _ = DeleteObject(font);
+                        if let Some(status) = &snapshot.status {
+                            let font = CreateFontW(
+                                16,
+                                0,
+                                0,
+                                0,
+                                600,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                PCWSTR(font_name.as_ptr()),
+                            );
+                            let old_font = SelectObject(hdc, font);
+                            let mut text_w = OsStr::new(status).encode_wide().collect::<Vec<u16>>();
+                            let mut calc_rect = RECT::default();
+                            DrawTextW(
+                                hdc,
+                                &mut text_w,
+                                &mut calc_rect,
+                                DT_CALCRECT | DT_LEFT | DT_TOP,
+                            );
+                            let mut pill = RECT {
+                                left: 16 - state.vx,
+                                top: 16 - state.vy,
+                                right: (16 - state.vx) + (calc_rect.right - calc_rect.left) + 16,
+                                bottom: (16 - state.vy) + (calc_rect.bottom - calc_rect.top) + 10,
+                            };
+                            FillRect(hdc, &pill, bg_brush);
+                            FrameRect(hdc, &pill, border_brush);
+                            pill.left += 8;
+                            pill.top += 5;
+                            DrawTextW(hdc, &mut text_w, &mut pill, DT_LEFT | DT_TOP);
+                            SelectObject(hdc, old_font);
+                            let _ = DeleteObject(font);
+                        }
+
                         let _ = DeleteObject(bg_brush);
                         let _ = DeleteObject(border_brush);
                     }
@@ -245,7 +315,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState;
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayStateData;
                 if !state_ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(state_ptr));
