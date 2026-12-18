@@ -51,7 +51,9 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>, CaptureError> {
 unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `EnumWindows` guarantees valid `hwnd` and passes `lparam` from `enumerate_windows`.
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        // Keep minimized (IsIconic) windows selectable in the picker; capture_window_once
+        // returns WindowUnavailable while minimized and resumes when restored.
+        if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
 

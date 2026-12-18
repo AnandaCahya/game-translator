@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  release-windows:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install desktop dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build & publish Tauri installers
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: v__VERSION__
+          releaseName: "Game Translator v__VERSION__"
+          releaseBody: |
+            Windows installers (NSIS & MSI) for Game Translator.
+
+            ### First-time setup
+            1. Install using the `.exe` (NSIS) or `.msi` installer below.
+            2. Download OCR models & ONNX Runtime into `%LOCALAPPDATA%\GameTranslator\models` (or run `setup-assets.ps1`).
+            3. Start Ollama (`ollama pull qwen2.5:3b`) or configure an OpenAI-compatible API endpoint.
+          releaseDraft: false
+          prerelease: false
+
+      - name: Attach setup-assets.ps1 to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" scripts/setup-assets.ps1 --clobber

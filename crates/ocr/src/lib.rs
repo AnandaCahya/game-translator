@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use game_translator_common::{CapturedFrame, FrameRect, OcrResult, OcrTextBlock};
@@ -52,12 +52,35 @@ impl Default for OnnxOcrConfig {
             det_model_path: PathBuf::from("models/ocr/det.onnx"),
             rec_model_path: PathBuf::from("models/ocr/rec.onnx"),
             dict_path: PathBuf::from("models/ocr/dict.txt"),
-            det_threshold: 0.22,
+            det_threshold: 0.30,
             min_box_size: 8,
             rec_height: 48,
             intra_threads: 4,
         }
     }
+}
+
+static ORT_ENV: Mutex<Option<Arc<Environment>>> = Mutex::new(None);
+
+fn get_or_init_ort_env(runtime_dll: Option<PathBuf>) -> Result<Arc<Environment>, OcrError> {
+    let mut guard = ORT_ENV
+        .lock()
+        .map_err(|_| OcrError::Runtime("ORT_ENV mutex poisoned".to_string()))?;
+    if let Some(env) = guard.as_ref() {
+        return Ok(Arc::clone(env));
+    }
+    let env_builder = if let Some(dll) = runtime_dll {
+        ort::init_from(dll).map_err(|e| OcrError::Runtime(e.to_string()))?
+    } else {
+        ort::init()
+    };
+    let env = Arc::new(
+        env_builder
+            .build()
+            .map_err(|e| OcrError::Runtime(e.to_string()))?,
+    );
+    *guard = Some(Arc::clone(&env));
+    Ok(env)
 }
 
 /// ONNX Runtime OCR provider using a DBNet text detector and CTC text recognizer.
@@ -93,17 +116,23 @@ impl OnnxOcrProvider {
         );
         dict.push(" ".to_string());
 
-        let env_builder = if std::env::var_os("ORT_DYLIB_PATH").is_none()
-            && std::path::Path::new("models/runtime/onnxruntime.dll").exists()
-        {
-            ort::init_from("models/runtime/onnxruntime.dll")
-                .map_err(|e| OcrError::Runtime(e.to_string()))?
+        let runtime_dll = if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+            let cwd_dll = PathBuf::from("models/runtime/onnxruntime.dll");
+            let sibling_dll = config
+                .det_model_path
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|models_dir| models_dir.join("runtime/onnxruntime.dll"));
+            if cwd_dll.exists() {
+                Some(cwd_dll)
+            } else {
+                sibling_dll.filter(|p| p.exists())
+            }
         } else {
-            ort::init()
+            None
         };
-        let env = env_builder
-            .build()
-            .map_err(|e| OcrError::Runtime(e.to_string()))?;
+
+        let env = get_or_init_ort_env(runtime_dll)?;
 
         let det_session = load_session(&env, &config.det_model_path, config.intra_threads)?;
         let rec_session = load_session(&env, &config.rec_model_path, config.intra_threads)?;
@@ -427,9 +456,9 @@ pub fn extract_boxes_from_prob_map(
                 && (min_x as u32) < max_w
                 && (min_y as u32) < max_h
             {
-                // Unclip DBNet shrunk text box so full glyphs are preserved for recognition.
-                let pad_x = (bh as f32 * 0.45).round().max(4.0);
-                let pad_y = (bh as f32 * 0.35).round().max(3.0);
+                // Unclip DBNet shrunk text box so top/bottom ascenders (like 'T') aren't clipped.
+                let pad_x = (bh as f32 * 0.35).round().max(3.0);
+                let pad_y = (bh as f32 * 0.28).round().max(3.0);
                 let x0 = (min_x as f32 - pad_x).max(0.0);
                 let y0 = (min_y as f32 - pad_y).max(0.0);
                 let x1 = ((max_x + 1) as f32 + pad_x).min(max_w as f32);
@@ -458,10 +487,14 @@ pub fn ctc_greedy_decode(
         return (String::new(), 0.0);
     }
 
-    let mut text = String::new();
-    let mut prev_idx = 0usize;
-    let mut conf_sum = 0.0f32;
-    let mut conf_count = 0usize;
+    let space_idx = dict.iter().rposition(|s| s == " ");
+
+    // Pass 1: find best class per step and estimate intra-word space-probability baseline.
+    let mut best_per_step = Vec::with_capacity(steps);
+    let mut blank_sp_probs = Vec::new();
+    let mut seen_char = false;
+    let mut cur_max_sp = 0.0f32;
+    let mut cur_blanks = 0usize;
 
     for t in 0..steps {
         let row = &logits[t * classes..(t + 1) * classes];
@@ -473,10 +506,84 @@ pub fn ctc_greedy_decode(
                 best_idx = i;
             }
         }
+        best_per_step.push((best_idx, best_val));
 
-        if best_idx != 0 && best_idx != prev_idx {
+        if best_idx == 0 {
+            if seen_char {
+                cur_blanks += 1;
+                if let Some(sp) = space_idx
+                    && sp < classes
+                {
+                    cur_max_sp = cur_max_sp.max(row[sp]);
+                }
+            }
+        } else {
+            if seen_char && cur_blanks >= 2 {
+                blank_sp_probs.push(cur_max_sp);
+            }
+            seen_char = dict.get(best_idx).is_some_and(|s| s != " ");
+            cur_blanks = 0;
+            cur_max_sp = 0.0;
+        }
+    }
+
+    // Intra-word gaps dominate transitions; 40th percentile gives a robust per-line baseline
+    // across different OCR models (ch vs en) and font kerning.
+    let adaptive_sp_thresh = if blank_sp_probs.len() >= 4 {
+        blank_sp_probs.sort_by(f32::total_cmp);
+        let baseline = blank_sp_probs[(blank_sp_probs.len() * 2) / 5];
+        (baseline * 6.0).clamp(0.0018, 0.08)
+    } else {
+        0.0022
+    };
+
+    // Pass 2: decode with adaptive space recovery.
+    let mut text = String::new();
+    let mut prev_idx = 0usize;
+    let mut last_emitted_space = true;
+    let mut blank_run = 0usize;
+    let mut max_sp_in_blank = 0.0f32;
+    let mut conf_sum = 0.0f32;
+    let mut conf_count = 0usize;
+
+    for (t, &(best_idx, best_val)) in best_per_step.iter().enumerate() {
+        let row = &logits[t * classes..(t + 1) * classes];
+        if best_idx == 0 {
+            blank_run += 1;
+            if let Some(sp) = space_idx
+                && sp < classes
+            {
+                max_sp_in_blank = max_sp_in_blank.max(row[sp]);
+            }
+            if !last_emitted_space
+                && (max_sp_in_blank >= 0.12
+                    || (blank_run >= 2 && max_sp_in_blank >= adaptive_sp_thresh))
+            {
+                text.push(' ');
+                last_emitted_space = true;
+                blank_run = 0;
+                max_sp_in_blank = 0.0;
+                prev_idx = space_idx.unwrap_or(0);
+                continue;
+            }
+            prev_idx = 0;
+            continue;
+        }
+
+        blank_run = 0;
+        max_sp_in_blank = 0.0;
+
+        if best_idx != prev_idx {
             if let Some(ch) = dict.get(best_idx) {
-                text.push_str(ch);
+                if ch == " " {
+                    if !last_emitted_space {
+                        text.push(' ');
+                        last_emitted_space = true;
+                    }
+                } else {
+                    text.push_str(ch);
+                    last_emitted_space = false;
+                }
             }
             conf_sum += best_val.clamp(0.0, 1.0);
             conf_count += 1;
@@ -537,11 +644,11 @@ pub fn merge_paragraph_blocks(mut blocks: Vec<OcrTextBlock>) -> Vec<OcrTextBlock
         }
     }
 
-    // Then merge stacked lines belonging to the same paragraph.
+    // Then merge stacked lines belonging to the same sentence/paragraph.
     let mut merged: Vec<OcrTextBlock> = Vec::new();
     for block in lines {
         if let Some(prev) = merged.last_mut()
-            && same_paragraph(&prev.bounds, &block.bounds)
+            && same_paragraph(&prev.bounds, &block.bounds, &prev.text)
         {
             prev.text.push(' ');
             prev.text.push_str(&block.text);
@@ -564,18 +671,35 @@ fn same_line(a: &FrameRect, b: &FrameRect) -> bool {
     gap_x <= a.height.max(b.height) * 1.2
 }
 
-fn same_paragraph(a: &FrameRect, b: &FrameRect) -> bool {
+fn ends_sentence(text: &str) -> bool {
+    matches!(
+        text.trim_end().chars().last(),
+        Some('.' | '!' | '?' | '。' | '！' | '？')
+    )
+}
+
+fn same_paragraph(a: &FrameRect, b: &FrameRect, prev_text: &str) -> bool {
     let line_h = a.height.max(b.height).max(1.0);
     let ratio = a.height.min(b.height) / line_h;
     if ratio < 0.65 {
         return false;
     }
     let gap_y = b.y - (a.y + a.height);
-    if gap_y < -line_h * 0.3 || gap_y > line_h * 0.85 {
+    let max_gap = if ends_sentence(prev_text) {
+        line_h * 0.75
+    } else {
+        // Incomplete sentence wrapping onto a second line tolerates larger line spacing.
+        line_h * 1.15
+    };
+    if gap_y < -line_h * 0.3 || gap_y > max_gap {
         return false;
     }
     let overlap_x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
-    overlap_x > 0.0 || (a.x - b.x).abs() <= line_h * 2.5
+    let center_a = a.x + a.width * 0.5;
+    let center_b = b.x + b.width * 0.5;
+    overlap_x > 0.0
+        || (a.x - b.x).abs() <= line_h * 2.5
+        || (center_a - center_b).abs() <= line_h * 3.0
 }
 
 fn union_rect(a: FrameRect, b: FrameRect) -> FrameRect {
@@ -611,7 +735,12 @@ mod tests {
     #[test]
     #[ignore = "requires downloaded models/ocr/* and ORT_DYLIB_PATH"]
     fn loads_onnx_models_from_disk() {
-        let cfg = OnnxOcrConfig::default();
+        let mut cfg = OnnxOcrConfig::default();
+        if !cfg.det_model_path.exists() {
+            cfg.det_model_path = PathBuf::from("../../models/ocr/det.onnx");
+            cfg.rec_model_path = PathBuf::from("../../models/ocr/rec.onnx");
+            cfg.dict_path = PathBuf::from("../../models/ocr/dict.txt");
+        }
         OnnxOcrProvider::load(cfg).expect("ONNX models should load");
     }
 
@@ -644,6 +773,29 @@ mod tests {
         let (text, conf) = ctc_greedy_decode(&logits, 4, 3, &dict);
         assert_eq!(text, "Hi");
         assert!(conf > 0.8);
+    }
+
+    #[test]
+    fn ctc_decode_recovers_space_near_blank() {
+        let dict = vec!["".into(), "a".into(), "b".into(), " ".into()];
+        // steps: "a", blank (with space prob 0.20), "b" -> "a b"
+        let logits = vec![
+            0.05, 0.90, 0.03, 0.02, // 'a'
+            0.70, 0.05, 0.05, 0.20, // blank narrowly beats space
+            0.05, 0.03, 0.90, 0.02, // 'b'
+        ];
+        let (text, _) = ctc_greedy_decode(&logits, 3, 4, &dict);
+        assert_eq!(text, "a b");
+
+        // Multi-step blank run with weak space signal (0.05) also recovers space.
+        let logits_run = vec![
+            0.05, 0.90, 0.03, 0.02, // 'a'
+            0.88, 0.04, 0.03, 0.05, // blank run 1
+            0.88, 0.03, 0.04, 0.05, // blank run 2
+            0.05, 0.03, 0.90, 0.02, // 'b'
+        ];
+        let (text_run, _) = ctc_greedy_decode(&logits_run, 4, 4, &dict);
+        assert_eq!(text_run, "a b");
     }
 
     #[test]
@@ -695,5 +847,93 @@ mod tests {
             para[0].text,
             "Sign in with your account to link this phone."
         );
+
+        // Centered 2-line incomplete sentence with generous gap (30px = 1.0 * line_h) merges.
+        let centered = merge_paragraph_blocks(vec![
+            OcrTextBlock {
+                text: "The district was so big that".into(),
+                confidence: 0.9,
+                bounds: FrameRect {
+                    x: 100.0,
+                    y: 200.0,
+                    width: 400.0,
+                    height: 30.0,
+                },
+                line_height: Some(30),
+                language: None,
+            },
+            OcrTextBlock {
+                text: "people got lost.".into(),
+                confidence: 0.9,
+                bounds: FrameRect {
+                    x: 200.0,
+                    y: 260.0,
+                    width: 200.0,
+                    height: 30.0,
+                },
+                line_height: Some(30),
+                language: None,
+            },
+        ]);
+        assert_eq!(centered.len(), 1);
+        assert_eq!(
+            centered[0].text,
+            "The district was so big that people got lost."
+        );
+
+        // Complete sentence followed by another with large gap (27px = 0.9 * line_h) stays separate.
+        let separate = merge_paragraph_blocks(vec![
+            OcrTextBlock {
+                text: "First sentence.".into(),
+                confidence: 0.9,
+                bounds: FrameRect {
+                    x: 100.0,
+                    y: 200.0,
+                    width: 200.0,
+                    height: 30.0,
+                },
+                line_height: Some(30),
+                language: None,
+            },
+            OcrTextBlock {
+                text: "Second sentence.".into(),
+                confidence: 0.9,
+                bounds: FrameRect {
+                    x: 100.0,
+                    y: 257.0,
+                    width: 200.0,
+                    height: 30.0,
+                },
+                line_height: Some(30),
+                language: None,
+            },
+        ]);
+        assert_eq!(separate.len(), 2);
+    }
+
+    #[test]
+    fn ctc_decode_adapts_space_threshold_per_line() {
+        let dict = vec!["".into(), "a".into(), "b".into(), " ".into()];
+        // 4 intra-word blank runs with sp=0.004 (baseline=0.004 -> thresh=0.024)
+        // plus 1 word boundary blank run with sp=0.030 -> "aaaaa b"
+        let char_a = [0.05, 0.90, 0.03, 0.02];
+        let char_b = [0.05, 0.03, 0.90, 0.02];
+        let intra = [0.90, 0.05, 0.046, 0.004];
+        let word_gap = [0.90, 0.04, 0.03, 0.030];
+
+        let mut logits = Vec::new();
+        for _ in 0..4 {
+            logits.extend_from_slice(&char_a);
+            logits.extend_from_slice(&intra);
+            logits.extend_from_slice(&intra);
+        }
+        logits.extend_from_slice(&char_a);
+        logits.extend_from_slice(&word_gap);
+        logits.extend_from_slice(&word_gap);
+        logits.extend_from_slice(&char_b);
+
+        let steps = logits.len() / 4;
+        let (text, _) = ctc_greedy_decode(&logits, steps, 4, &dict);
+        assert_eq!(text, "aaaaa b");
     }
 }

@@ -104,7 +104,7 @@ impl TranslationProvider for OpenAiCompatibleProvider {
     }
 
     fn options_fingerprint(&self) -> String {
-        format!("{}@{}#v3", self.config.base_url, self.config.model)
+        format!("{}@{}#v4", self.config.base_url, self.config.model)
     }
 
     fn translate<'a>(
@@ -120,7 +120,7 @@ impl TranslationProvider for OpenAiCompatibleProvider {
             let src_name = language_name(&req.source_lang);
             let dst_name = language_name(&req.target_lang);
             let system_prompt = format!(
-                "You are a professional game/UI translator. Translate from {src_name} to {dst_name}. Output ONLY pure {dst_name}. Never output Chinese, Japanese, or {src_name} words (except proper nouns/names). No explanations or quotes."
+                "You are a professional game/UI translator. Translate from {src_name} to {dst_name}. If the input text has missing spaces between words, infer the word boundaries and output properly spaced {dst_name}. Output ONLY pure {dst_name}. Never output Chinese, Japanese, or {src_name} words (except proper nouns/names). No explanations or quotes."
             );
             let user_prompt = format!(
                 "Translate the following text into pure {dst_name}:\n{}",

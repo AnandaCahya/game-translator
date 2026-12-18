@@ -8,6 +8,8 @@ rust-version.workspace = true
 [dependencies]
 game-translator-cache = { path = "../cache" }
 game-translator-common = { path = "../common" }
+game-translator-glossary = { path = "../glossary" }
+game-translator-history = { path = "../history" }
 game-translator-image-processing = { path = "../image-processing" }
 game-translator-ocr = { path = "../ocr" }
 game-translator-translation = { path = "../translation" }

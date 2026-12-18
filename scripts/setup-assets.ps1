@@ -12,8 +12,13 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$OcrDir = Join-Path $RepoRoot "models\ocr"
-$RuntimeDir = Join-Path $RepoRoot "models\runtime"
+$ModelsRoot = if (Test-Path (Join-Path $RepoRoot "Cargo.toml")) {
+    Join-Path $RepoRoot "models"
+} else {
+    Join-Path $env:LOCALAPPDATA "GameTranslator\models"
+}
+$OcrDir = Join-Path $ModelsRoot "ocr"
+$RuntimeDir = Join-Path $ModelsRoot "runtime"
 
 New-Item -ItemType Directory -Force -Path $OcrDir | Out-Null
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null

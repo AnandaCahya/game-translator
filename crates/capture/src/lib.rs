@@ -57,7 +57,7 @@ impl Drop for CaptureHandle {
     }
 }
 
-/// Enumerates visible, non-minimized top-level windows with non-empty titles.
+/// Enumerates visible top-level windows (including minimized) with non-empty titles.
 pub fn enumerate_windows() -> Result<Vec<WindowInfo>, CaptureError> {
     #[cfg(windows)]
     {

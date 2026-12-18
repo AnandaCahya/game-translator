@@ -13,6 +13,7 @@ members = [
     "crates/pipeline",
     "crates/overlay",
     "crates/ipc",
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
