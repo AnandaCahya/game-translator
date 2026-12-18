@@ -6,4 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+game-translator-common = { path = "../common" }
 serde.workspace = true
+thiserror.workspace = true
