@@ -6,4 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+game-translator-cache = { path = "../cache" }
+game-translator-common = { path = "../common" }
+game-translator-image-processing = { path = "../image-processing" }
+game-translator-ocr = { path = "../ocr" }
+game-translator-translation = { path = "../translation" }
 serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

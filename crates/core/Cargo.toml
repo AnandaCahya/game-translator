@@ -6,4 +6,15 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+game-translator-cache = { path = "../cache" }
+game-translator-capture = { path = "../capture" }
+game-translator-common = { path = "../common" }
+game-translator-ocr = { path = "../ocr" }
+game-translator-overlay = { path = "../overlay" }
+game-translator-pipeline = { path = "../pipeline" }
+game-translator-translation = { path = "../translation" }
 serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

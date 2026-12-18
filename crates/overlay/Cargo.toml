@@ -6,4 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+game-translator-common = { path = "../common" }
 serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
