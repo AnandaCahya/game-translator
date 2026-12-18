@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use game_translator_common::{CapturedFrame, FrameRect, OcrResult, OcrTextBlock};
 use game_translator_image_processing::{RgbImage, prepare_rgb};
-use ort::session::{Session, builder::GraphOptimizationLevel};
+use ort::environment::Environment;
+use ort::session::Session;
 use ort::value::Tensor;
 use thiserror::Error;
 
@@ -51,7 +52,7 @@ impl Default for OnnxOcrConfig {
             det_model_path: PathBuf::from("models/ocr/det.onnx"),
             rec_model_path: PathBuf::from("models/ocr/rec.onnx"),
             dict_path: PathBuf::from("models/ocr/dict.txt"),
-            det_threshold: 0.3,
+            det_threshold: 0.22,
             min_box_size: 8,
             rec_height: 48,
             intra_threads: 4,
@@ -92,27 +93,20 @@ impl OnnxOcrProvider {
         );
         dict.push(" ".to_string());
 
-        let env = ort::init()
+        let env_builder = if std::env::var_os("ORT_DYLIB_PATH").is_none()
+            && std::path::Path::new("models/runtime/onnxruntime.dll").exists()
+        {
+            ort::init_from("models/runtime/onnxruntime.dll")
+                .map_err(|e| OcrError::Runtime(e.to_string()))?
+        } else {
+            ort::init()
+        };
+        let env = env_builder
             .build()
             .map_err(|e| OcrError::Runtime(e.to_string()))?;
 
-        let det_session = Session::builder(&env)
-            .map_err(|e| OcrError::Runtime(e.to_string()))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| OcrError::Runtime(e.to_string()))?
-            .with_intra_threads(config.intra_threads)
-            .map_err(|e| OcrError::Runtime(e.to_string()))?
-            .commit_from_file(&config.det_model_path)
-            .map_err(|e| OcrError::Runtime(e.to_string()))?;
-
-        let rec_session = Session::builder(&env)
-            .map_err(|e| OcrError::Runtime(e.to_string()))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| OcrError::Runtime(e.to_string()))?
-            .with_intra_threads(config.intra_threads)
-            .map_err(|e| OcrError::Runtime(e.to_string()))?
-            .commit_from_file(&config.rec_model_path)
-            .map_err(|e| OcrError::Runtime(e.to_string()))?;
+        let det_session = load_session(&env, &config.det_model_path, config.intra_threads)?;
+        let rec_session = load_session(&env, &config.rec_model_path, config.intra_threads)?;
 
         Ok(Self {
             config,
@@ -216,20 +210,23 @@ impl OcrProvider for OnnxOcrProvider {
         for b in boxes {
             let (text, confidence) = self.recognize_box(&rgb, b)?;
             let trimmed = text.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && confidence >= 0.25 {
+                let inset_x = if b.width > 12.0 { 2.0 } else { 0.0 };
                 blocks.push(OcrTextBlock {
                     text: trimmed.to_string(),
                     confidence,
                     bounds: FrameRect {
-                        x: b.x + offset_x,
+                        x: b.x + offset_x + inset_x,
                         y: b.y + offset_y,
-                        width: b.width,
-                        height: b.height,
+                        width: (b.width - inset_x * 2.0).max(1.0),
+                        height: b.height.max(1.0),
                     },
+                    line_height: Some(b.height.round().max(10.0) as u32),
                     language: None,
                 });
             }
         }
+        let blocks = merge_paragraph_blocks(blocks);
 
         Ok(OcrResult {
             session_id: frame.session_id,
@@ -272,6 +269,7 @@ impl OcrProvider for StubOcrProvider {
                 text: self.fixed_text.clone(),
                 confidence: 0.99,
                 bounds,
+                line_height: Some(bounds.height.round().max(12.0) as u32),
                 language: None,
             }]
         };
@@ -299,7 +297,8 @@ fn rgb_to_nchw_imagenet(rgb: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u
             let s = (y * src_w as usize + x) * 3;
             let d = y * dst_w as usize + x;
             for c in 0..3 {
-                let v = rgb[s + c] as f32 / 255.0;
+                // PaddleOCR det expects BGR order.
+                let v = rgb[s + (2 - c)] as f32 / 255.0;
                 out[c * plane + d] = (v - MEAN[c]) / STD[c];
             }
         }
@@ -310,19 +309,38 @@ fn rgb_to_nchw_imagenet(rgb: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u
 fn resize_rgb_to_nchw_rec(img: &RgbImage, dst_w: u32, dst_h: u32) -> Vec<f32> {
     let plane = (dst_w as usize) * (dst_h as usize);
     let mut out = vec![0.0f32; plane * 3];
+    let scale_x = img.width as f32 / dst_w as f32;
+    let scale_y = img.height as f32 / dst_h as f32;
+
     for y in 0..dst_h {
-        let sy = ((y as f32 / dst_h as f32) * img.height as f32)
-            .floor()
-            .min((img.height - 1) as f32) as usize;
+        let fy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (img.height - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(img.height as usize - 1);
+        let wy = fy - y0 as f32;
+
         for x in 0..dst_w {
-            let sx = ((x as f32 / dst_w as f32) * img.width as f32)
-                .floor()
-                .min((img.width - 1) as f32) as usize;
-            let s = (sy * img.width as usize + sx) * 3;
+            let fx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (img.width - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(img.width as usize - 1);
+            let wx = fx - x0 as f32;
+
+            let p00 = (y0 * img.width as usize + x0) * 3;
+            let p10 = (y0 * img.width as usize + x1) * 3;
+            let p01 = (y1 * img.width as usize + x0) * 3;
+            let p11 = (y1 * img.width as usize + x1) * 3;
             let d = (y as usize) * (dst_w as usize) + (x as usize);
+
             for c in 0..3 {
-                // PaddleOCR rec normalization: (pixel / 255 - 0.5) / 0.5
-                out[c * plane + d] = (img.data[s + c] as f32 / 127.5) - 1.0;
+                // PaddleOCR rec expects BGR order with (pixel / 127.5) - 1.0.
+                let ch = 2 - c;
+                let v00 = img.data[p00 + ch] as f32;
+                let v10 = img.data[p10 + ch] as f32;
+                let v01 = img.data[p01 + ch] as f32;
+                let v11 = img.data[p11 + ch] as f32;
+                let v0 = v00 + (v10 - v00) * wx;
+                let v1 = v01 + (v11 - v01) * wx;
+                let v = v0 + (v1 - v0) * wy;
+                out[c * plane + d] = (v / 127.5) - 1.0;
             }
         }
     }
@@ -409,11 +427,18 @@ pub fn extract_boxes_from_prob_map(
                 && (min_x as u32) < max_w
                 && (min_y as u32) < max_h
             {
+                // Unclip DBNet shrunk text box so full glyphs are preserved for recognition.
+                let pad_x = (bh as f32 * 0.45).round().max(4.0);
+                let pad_y = (bh as f32 * 0.35).round().max(3.0);
+                let x0 = (min_x as f32 - pad_x).max(0.0);
+                let y0 = (min_y as f32 - pad_y).max(0.0);
+                let x1 = ((max_x + 1) as f32 + pad_x).min(max_w as f32);
+                let y1 = ((max_y + 1) as f32 + pad_y).min(max_h as f32);
                 boxes.push(FrameRect {
-                    x: min_x as f32,
-                    y: min_y as f32,
-                    width: bw.min(max_w - min_x as u32) as f32,
-                    height: bh.min(max_h - min_y as u32) as f32,
+                    x: x0,
+                    y: y0,
+                    width: (x1 - x0).max(1.0),
+                    height: (y1 - y0).max(1.0),
                 });
             }
         }
@@ -467,9 +492,128 @@ pub fn ctc_greedy_decode(
     (text, avg_conf)
 }
 
+/// Merges horizontally adjacent boxes on the same text line before recognition.
+pub fn merge_same_line_boxes(mut boxes: Vec<FrameRect>) -> Vec<FrameRect> {
+    boxes.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+    let mut merged: Vec<FrameRect> = Vec::new();
+
+    for b in boxes {
+        if let Some(prev) = merged.iter_mut().find(|p| same_line(p, &b)) {
+            *prev = union_rect(*prev, b);
+        } else {
+            merged.push(b);
+        }
+    }
+    merged
+}
+
+/// Merges horizontally adjacent OCR blocks on the same line, then vertically stacked paragraph lines.
+pub fn merge_paragraph_blocks(mut blocks: Vec<OcrTextBlock>) -> Vec<OcrTextBlock> {
+    blocks.sort_by(|a, b| {
+        a.bounds
+            .y
+            .total_cmp(&b.bounds.y)
+            .then_with(|| a.bounds.x.total_cmp(&b.bounds.x))
+    });
+
+    // First join blocks on the same line left-to-right with a space.
+    let mut lines: Vec<OcrTextBlock> = Vec::new();
+    for block in blocks {
+        if let Some(prev) = lines
+            .iter_mut()
+            .find(|p| same_line(&p.bounds, &block.bounds))
+        {
+            if block.bounds.x >= prev.bounds.x {
+                prev.text.push(' ');
+                prev.text.push_str(&block.text);
+            } else {
+                prev.text = format!("{} {}", block.text, prev.text);
+            }
+            prev.confidence = prev.confidence.min(block.confidence);
+            prev.bounds = union_rect(prev.bounds, block.bounds);
+            prev.line_height = prev.line_height.max(block.line_height);
+        } else {
+            lines.push(block);
+        }
+    }
+
+    // Then merge stacked lines belonging to the same paragraph.
+    let mut merged: Vec<OcrTextBlock> = Vec::new();
+    for block in lines {
+        if let Some(prev) = merged.last_mut()
+            && same_paragraph(&prev.bounds, &block.bounds)
+        {
+            prev.text.push(' ');
+            prev.text.push_str(&block.text);
+            prev.confidence = prev.confidence.min(block.confidence);
+            prev.bounds = union_rect(prev.bounds, block.bounds);
+            continue;
+        }
+        merged.push(block);
+    }
+    merged
+}
+
+fn same_line(a: &FrameRect, b: &FrameRect) -> bool {
+    let overlap_y = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+    let min_h = a.height.min(b.height).max(1.0);
+    if overlap_y < min_h * 0.5 {
+        return false;
+    }
+    let gap_x = (b.x - (a.x + a.width)).max(a.x - (b.x + b.width));
+    gap_x <= a.height.max(b.height) * 1.2
+}
+
+fn same_paragraph(a: &FrameRect, b: &FrameRect) -> bool {
+    let line_h = a.height.max(b.height).max(1.0);
+    let ratio = a.height.min(b.height) / line_h;
+    if ratio < 0.65 {
+        return false;
+    }
+    let gap_y = b.y - (a.y + a.height);
+    if gap_y < -line_h * 0.3 || gap_y > line_h * 0.85 {
+        return false;
+    }
+    let overlap_x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+    overlap_x > 0.0 || (a.x - b.x).abs() <= line_h * 2.5
+}
+
+fn union_rect(a: FrameRect, b: FrameRect) -> FrameRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    FrameRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+fn load_session(
+    env: &Environment,
+    path: &std::path::Path,
+    intra_threads: usize,
+) -> Result<Session, OcrError> {
+    Session::builder(env)
+        .map_err(|e| OcrError::Runtime(e.to_string()))?
+        .with_intra_threads(intra_threads)
+        .map_err(|e| OcrError::Runtime(e.to_string()))?
+        .commit_from_file(path)
+        .map_err(|e| OcrError::Runtime(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires downloaded models/ocr/* and ORT_DYLIB_PATH"]
+    fn loads_onnx_models_from_disk() {
+        let cfg = OnnxOcrConfig::default();
+        OnnxOcrProvider::load(cfg).expect("ONNX models should load");
+    }
 
     #[test]
     fn extracts_connected_box_from_prob_map() {
@@ -484,10 +628,10 @@ mod tests {
         assert_eq!(
             boxes[0],
             FrameRect {
-                x: 3.0,
-                y: 2.0,
-                width: 5.0,
-                height: 3.0,
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 8.0,
             }
         );
     }
@@ -500,5 +644,56 @@ mod tests {
         let (text, conf) = ctc_greedy_decode(&logits, 4, 3, &dict);
         assert_eq!(text, "Hi");
         assert!(conf > 0.8);
+    }
+
+    #[test]
+    fn merges_same_line_and_paragraph_blocks() {
+        let line_boxes = merge_same_line_boxes(vec![
+            FrameRect {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 20.0,
+            },
+            FrameRect {
+                x: 58.0,
+                y: 11.0,
+                width: 45.0,
+                height: 20.0,
+            },
+        ]);
+        assert_eq!(line_boxes.len(), 1);
+
+        let para = merge_paragraph_blocks(vec![
+            OcrTextBlock {
+                text: "Sign in with your account to".into(),
+                confidence: 0.9,
+                bounds: FrameRect {
+                    x: 20.0,
+                    y: 100.0,
+                    width: 220.0,
+                    height: 20.0,
+                },
+                line_height: Some(20),
+                language: None,
+            },
+            OcrTextBlock {
+                text: "link this phone.".into(),
+                confidence: 0.88,
+                bounds: FrameRect {
+                    x: 20.0,
+                    y: 125.0,
+                    width: 140.0,
+                    height: 20.0,
+                },
+                line_height: Some(20),
+                language: None,
+            },
+        ]);
+        assert_eq!(para.len(), 1);
+        assert_eq!(
+            para[0].text,
+            "Sign in with your account to link this phone."
+        );
     }
 }

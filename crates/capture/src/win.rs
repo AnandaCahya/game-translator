@@ -15,7 +15,9 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible,
@@ -24,7 +26,16 @@ use windows::core::PWSTR;
 
 use crate::CaptureError;
 
+pub fn ensure_dpi_aware() {
+    // SAFETY: Sets process-wide Per-Monitor DPI Awareness v2 so window rects and screen metrics
+    // use physical pixels instead of virtualized 96-DPI coordinates.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 pub fn enumerate_windows() -> Result<Vec<WindowInfo>, CaptureError> {
+    ensure_dpi_aware();
     let mut windows_list: Vec<WindowInfo> = Vec::new();
     let ptr = &mut windows_list as *mut Vec<WindowInfo>;
 
@@ -132,6 +143,7 @@ pub fn capture_window_once(
     session_id: SessionId,
     seq: FrameSeq,
 ) -> Result<CapturedFrame, CaptureError> {
+    ensure_dpi_aware();
     let hwnd = HWND(window_id as usize as *mut core::ffi::c_void);
 
     // SAFETY: Checks window validity, visibility, and dimensions before allocating GDI resources.
